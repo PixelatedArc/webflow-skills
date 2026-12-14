@@ -256,6 +256,73 @@ The only CSS motion allowed without asking: simple state changes set in the Styl
 
 Behaviour that isn't motion may still need a small script, e.g. the FAQ pattern: `data-faq-question` / `data-faq-answer` on CMS items, a footer script that builds accessible accordion buttons and injects `FAQPage` JSON-LD. Prefer a native element (Webflow dropdown, tabs, slider) when one fits.
 
+### 3D and WebGL (custom code)
+
+Three.js scenes can't be built with native Interactions, so 3D is custom code: build it only when the user asks for it. Native Interactions still handle the rest of the page's motion, and the Designer-lag rule above still applies (no infinite CSS animation in embeds). Learned from two hand-built portfolios with smooth WebGL (Hasan Zafar's and Faaiz Hussain's). Apply the same rules inside Webflow.
+
+**Where it lives in Webflow**
+- The canvas goes in a classed div placed in the Designer (e.g. `hero_canvas`, `work_stage`), usually `position: absolute; inset: 0` behind the section content, with `pointer-events: none` unless the scene is interactive. The script creates the `<canvas>` inside it or uses one already there; never style it by ID.
+- Real content stays in the HTML: headings, text and links are Webflow elements, never drawn only in the canvas. If a 3D card links somewhere, the same link exists as a normal HTML link. The canvas gets `aria-hidden="true"`.
+- Load libraries as **ES modules from jsDelivr with pinned versions**, through an import map in the page or site **Head** code (it must come before the body scripts that import from it), plus `<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>`:
+  ```html
+  <script type="importmap">
+  { "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+    "gsap": "https://cdn.jsdelivr.net/npm/gsap@3.13.0/index.js",
+    "gsap/": "https://cdn.jsdelivr.net/npm/gsap@3.13.0/"
+  } }
+  </script>
+  ```
+  Never use `latest` or an unpinned URL. Don't use the old global builds (`three.min.js` r128 and `examples/js/`); they are deprecated. If the site already loads GSAP through Webflow's own GSAP setting, don't load a second copy.
+- **All scene code goes in Webflow's body code** (Custom code → "Before </body> tag"), as `<script type="module">` blocks. Don't host scene code on GitHub or another server. Only the libraries themselves come from jsDelivr.
+  - Code for one page goes in that **page's** body code (Page settings). Code shared by several pages, such as Lenis set-up or the shared loop, goes in the **site's** body code (Site settings).
+  - Keep one clearly commented `<script type="module">` block per scene (`/* Hero: 3D logo */`), so each scene can be found and edited on its own.
+  - **Size limit: 50,000 characters per box.** That applies to the site Head, site Footer, page Head and page body code, and to *each* Code Embed element separately. Check the size before pasting.
+  - **When a page's code is too big, split it across Code Embeds** (tested in a real browser; each rule below breaks the code if ignored):
+    - Split only **between whole pieces**: whole scenes, whole functions, whole statements. Never cut a function, object or block in half; both halves then fail with syntax errors and nothing in either runs.
+    - Each embed holds its own complete `<script type="module">`. Modules don't share variables, so the pieces talk through one namespace object: the first sets `window.App = window.App || {}`, the others read and add to `App` (e.g. `App.renderer`, `App.onFrame`).
+    - Order matters: modules run in page order, after the page is built. Put the shared set-up (Lenis, the loop, helpers) in the first embed and the scenes after it.
+    - Place the embeds together at the end of `page-wrapper`, after the Footer, in a classed wrapper div (`page-code`) set to `display: none`. Never put them inside a component, or the code runs once per instance.
+    - Avoid plain (non-module) scripts in embeds. If one is needed, it runs where it sits and can't see elements further down the page, so wrap its work in `DOMContentLoaded`.
+    - The import map stays in the Head code, once, above every module.
+    - Embed scripts don't run on the Designer canvas, so test on the published `.webflow.io` page.
+  - Keep a readable copy of every block in the project files, because Webflow keeps no history of custom code.
+
+**Start-up**
+- Wrap set-up in `try { init(); } catch (e) { console.warn(...) }`. If WebGL is missing or fails, the section still works without it (static image or plain content), and nothing else on the page breaks.
+- Heavy scenes below the fold start late: after `load`, in `requestIdleCallback` (fallback `setTimeout`), or as soon as an IntersectionObserver with a large `rootMargin` (about `150% 0px`) sees the section coming. Wait for the fonts and images the scene draws with before building it.
+- Call `renderer.compile(scene, camera)` once at set-up, so shaders don't compile on the first scroll and stutter.
+
+**Renderer**
+- `renderer.setPixelRatio(Math.min(devicePixelRatio, 2))`, and cap it at 1.5 on phones (or for full-screen scenes).
+- `powerPreference: 'low-power'` for small decorative objects, `'high-performance'` only for full-screen scenes.
+- Over the Webflow design: `alpha: true` and `renderer.setClearColor(0x000000, 0)`. As a full background: an opaque clear color matching the section's background variable.
+- Size from the container, not the window: `renderer.setSize(box.clientWidth, box.clientHeight, false)` (the `false` lets CSS own the display size), update the camera's aspect, and re-run on a `ResizeObserver` or a `resize` listener.
+- For objects that line up with page layout, use an OrthographicCamera where one unit is one CSS pixel.
+
+**Render loop: only when it can be seen**
+- Render only while the canvas is on screen: an IntersectionObserver sets a `visible` flag and starts or cancels the `requestAnimationFrame`. Also skip frames when `document.hidden`.
+- Use one clock per page: when GSAP is loaded, drive render work from `gsap.ticker` (or one shared rAF). With Lenis, call `lenis.raf(time)` in that same loop and `lenis.on('scroll', ScrollTrigger.update)`.
+- Endless CSS animations elsewhere on the page (marquees, morphing blobs) also pause off screen, via `animation-play-state: paused` from an IntersectionObserver.
+
+**Motion with GSAP**
+- GSAP animates the Three.js objects and uniforms directly (`gsap.to(mesh.rotation, …)`, `gsap.to(uniforms.uProgress, { value: 1 })`), and ScrollTrigger drives scroll scenes (`scrub`, `pin`, `snap`, `invalidateOnRefresh: true`). Call `ScrollTrigger.refresh()` after `load` and after the loader finishes.
+- Pointer-follow (tilt, look-at, lean) eases toward the target every frame (`cur += (aim - cur) * .06`) and only runs on `(hover: hover) and (pointer: fine)` devices.
+- Webflow Interactions and custom GSAP never animate the same element.
+
+**Phones**
+- Lighter scenes below 760px: fewer geometry segments (e.g. 64 instead of 96), fewer particles (e.g. 900 instead of 2200), and no post-processing (bloom only on desktop).
+- Re-frame for tall screens: a wider camera FOV and objects moved so they don't cover text or faces. Check the result at 390px wide.
+
+**Reduced motion**
+- Under `prefers-reduced-motion: reduce`, render **one still frame of the finished state** and start no loop, scroll scrub or pointer motion.
+- Hidden start states are set only by script (add a class like `motion` to `<html>` when motion is allowed), with a timeout that shows everything if the script never runs.
+
+**Testing**
+- Test every scene in a real browser: check frame times and long tasks as well as screenshots, on desktop and a throttled phone profile. Use the parallax-threejs tools when they are available (`memcheck` for undisposed geometries and textures, `ship-check` for Lighthouse and Core Web Vitals).
+- When a scene is removed or rebuilt, `dispose()` its geometries, materials, textures and render targets.
+
 ## Forms and sliders
 
 - Use **native Webflow forms**, with the success and error states styled. Don't use third-party form services unless the user asks.
@@ -388,6 +455,7 @@ Run this before calling a site finished, and report the results to the user:
 - **Navbar, footer and links:** Navbar instance sits in the page's position wrapper on every page; all nav, footer and button links are page links (no `#`); social links have real URLs, an `aria-label` and open in a new tab; mobile and desktop CTAs show at the right breakpoints; dropdown works with the keyboard.
 - **Interactions:** all motion built as native GSAP Interactions (no animation custom code unless the user asked), none unused, all named for what they do, reduced-motion playback set.
 - **Animations:** reveals used sparingly, at most one reveal style per section. No `@keyframes`, infinite animations or `scroll-behavior` in embeds (they run on the Designer canvas).
+- **3D scenes (if any):** pinned library versions, render only while on screen, pixel ratio capped, lighter on phones, still frame under reduced motion, page works with WebGL off, frame times checked in a real browser.
 - **Headings:** one H1 per page, no skipped levels.
 - **Breakpoints:** check all four (desktop, 991, 767, 479) for overflow and broken visual hierarchy.
 - **PageSpeed Insights:** run it on mobile and desktop and report the Performance, Accessibility, Best Practices and SEO scores.
